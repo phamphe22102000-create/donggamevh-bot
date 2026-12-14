@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: donggamevh-bot
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot.py
+    healthCheckPath: /health
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: ADMIN_CHAT_ID
+        sync: false
+      - key: ZALO_URL
+        sync: false
+      - key: SHEET_URL
+        value: https://docs.google.com/spreadsheets/d/1F6RAR9lnbfTe4sq1YlQoQ3rumX6CYK04FOUZS9pR0IQ/export?format=csv&gid=262283105
+      - key: CACHE_TTL
+        value: "60"
