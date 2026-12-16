@@ -1,3 +1,4 @@
+import atexit
 import csv
 import hashlib
 import hmac
@@ -5,6 +6,7 @@ import html
 import io
 import json
 import os
+import signal
 import threading
 import time
 import unicodedata
@@ -207,6 +209,101 @@ def save_json(path: Path, data: dict) -> None:
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+class GistBackup:
+    def __init__(self, token: str, gist_id: str) -> None:
+        self.token = token.strip()
+        self.gist_id = gist_id.strip()
+        self.enabled = bool(self.token and self.gist_id)
+        self._lock = threading.Lock()
+        self._dirty = False
+        self._last_flush = 0.0
+        self._loaded_ok = False
+        self._stats_ref: dict | None = None
+        self._fmap_ref: dict | None = None
+
+    def _request(self, method: str, body: dict | None = None) -> dict:
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        headers = {
+            "Authorization": f"Bearer {self.token}",
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "DongGameVHBot/1.0",
+        }
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(
+            f"https://api.github.com/gists/{self.gist_id}",
+            data=data,
+            headers=headers,
+            method=method,
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def load_all(self) -> tuple[dict | None, dict | None]:
+        if not self.enabled:
+            return None, None
+        try:
+            res = self._request("GET")
+            files = res.get("files") or {}
+            stats_data = None
+            fmap_data = None
+            if "stats.json" in files and files["stats.json"].get("content"):
+                stats_data = json.loads(files["stats.json"]["content"])
+            if "forward_map.json" in files and files["forward_map.json"].get("content"):
+                fmap_data = json.loads(files["forward_map.json"]["content"])
+            self._loaded_ok = True
+            return stats_data, fmap_data
+        except Exception as exc:
+            log_line(f"gist load failed: {exc}")
+            return None, None
+
+    def bind(self, stats: dict, forward_map: dict) -> None:
+        self._stats_ref = stats
+        self._fmap_ref = forward_map
+        if self.enabled:
+            threading.Thread(target=self._loop, daemon=True).start()
+
+    def mark_dirty(self) -> None:
+        if self.enabled:
+            with self._lock:
+                self._dirty = True
+
+    def flush_now(self) -> bool:
+        if not self.enabled or self._stats_ref is None or self._fmap_ref is None:
+            return False
+        if not self._loaded_ok and not self._stats_ref.get("users"):
+            return False
+        with self._lock:
+            stats_snap = json.dumps(self._stats_ref, ensure_ascii=False, indent=2)
+            fmap_snap = json.dumps(self._fmap_ref, ensure_ascii=False, indent=2)
+            self._dirty = False
+            self._last_flush = time.monotonic()
+        try:
+            self._request(
+                "PATCH",
+                {
+                    "files": {
+                        "stats.json": {"content": stats_snap},
+                        "forward_map.json": {"content": fmap_snap},
+                    }
+                },
+            )
+            return True
+        except Exception as exc:
+            log_line(f"gist flush failed: {exc}")
+            with self._lock:
+                self._dirty = True
+            return False
+
+    def _loop(self) -> None:
+        while True:
+            time.sleep(5)
+            with self._lock:
+                should_flush = self._dirty and (time.monotonic() - self._last_flush) >= 15
+            if should_flush:
+                self.flush_now()
+
+
 AUTO_REPLIES: list[tuple[tuple[str, ...], str]] = [
     (
         ("cach cai", "huong dan cai", "cai dat", "cai sao", "ap patch", "file obb"),
@@ -250,9 +347,10 @@ def match_auto_reply(text: str) -> str | None:
 
 
 class DongGameBot:
-    def __init__(self, tg: TgClient, catalog: SheetCatalog) -> None:
+    def __init__(self, tg: TgClient, catalog: SheetCatalog, backup: GistBackup) -> None:
         self.tg = tg
         self.catalog = catalog
+        self.backup = backup
         self.admin_chat_id = os.environ.get("ADMIN_CHAT_ID", "").strip()
         self.admin_username = os.environ.get("ADMIN_USERNAME", "").strip()
         self.zalo_url = os.environ.get("ZALO_URL", "").strip()
@@ -264,20 +362,60 @@ class DongGameBot:
             {"users": {}, "game_clicks": {}, "likes": {}, "reports": 0, "suggests": 0},
         )
         self.forward_map: dict[str, dict] = load_json(self.forward_map_path, {})
+        remote_stats, remote_fmap = self.backup.load_all()
+        if isinstance(remote_stats, dict):
+            self._merge_stats(remote_stats)
+            save_json(self.stats_path, self.stats)
+        if isinstance(remote_fmap, dict):
+            merged_fmap = {**remote_fmap, **self.forward_map}
+            self.forward_map.clear()
+            self.forward_map.update(merged_fmap)
+            save_json(self.forward_map_path, self.forward_map)
+        self.backup.bind(self.stats, self.forward_map)
         self.last_submit_ts: dict[int, float] = {}
 
+    def _merge_stats(self, remote: dict) -> None:
+        local_users = self.stats.setdefault("users", {})
+        for uid, info in (remote.get("users") or {}).items():
+            if uid not in local_users:
+                local_users[uid] = info
+        local_clicks = self.stats.setdefault("game_clicks", {})
+        for gname, cnt in (remote.get("game_clicks") or {}).items():
+            local_clicks[gname] = max(local_clicks.get(gname, 0), int(cnt))
+        local_likes = self.stats.setdefault("likes", {})
+        for gname, uids in (remote.get("likes") or {}).items():
+            merged = list(dict.fromkeys(local_likes.get(gname, []) + list(uids)))
+            local_likes[gname] = merged
+        self.stats["reports"] = max(self.stats.get("reports", 0), int(remote.get("reports", 0)))
+        self.stats["suggests"] = max(self.stats.get("suggests", 0), int(remote.get("suggests", 0)))
+
+    def _persist_stats(self) -> None:
+        save_json(self.stats_path, self.stats)
+        self.backup.mark_dirty()
+
     def record_user(self, chat_id: int, first_name: str, username: str) -> None:
-        self.stats.setdefault("users", {})[str(chat_id)] = {
+        users = self.stats.setdefault("users", {})
+        uid = str(chat_id)
+        now_ts = int(time.time())
+        prev = users.get(uid)
+        if (
+            prev
+            and prev.get("name") == first_name
+            and prev.get("username") == username
+            and (now_ts - int(prev.get("last_seen", 0))) < 3600
+        ):
+            return
+        users[uid] = {
             "name": first_name,
             "username": username,
-            "last_seen": int(time.time()),
+            "last_seen": now_ts,
         }
-        save_json(self.stats_path, self.stats)
+        self._persist_stats()
 
     def record_game_click(self, game_name: str) -> None:
         clicks = self.stats.setdefault("game_clicks", {})
         clicks[game_name] = clicks.get(game_name, 0) + 1
-        save_json(self.stats_path, self.stats)
+        self._persist_stats()
 
     def like_count(self, game_name: str) -> int:
         return len(self.stats.setdefault("likes", {}).get(game_name, []))
@@ -291,7 +429,7 @@ class DongGameBot:
         else:
             users.append(chat_id)
             liked = True
-        save_json(self.stats_path, self.stats)
+        self._persist_stats()
         return liked, len(users)
 
     def setup_commands(self) -> None:
@@ -487,6 +625,7 @@ class DongGameBot:
                     for k in oldest:
                         self.forward_map.pop(k, None)
                 save_json(self.forward_map_path, self.forward_map)
+                self.backup.mark_dirty()
         except Exception as exc:
             log_line(f"admin notify failed: {exc}")
 
@@ -533,6 +672,33 @@ class DongGameBot:
                 {"chat_id": msg["chat"]["id"], "text": f"❌ Không gửi được: {exc}"},
             )
         return True
+
+    def run_broadcast(self, admin_chat_id: int, msg_body: str) -> None:
+        users = list(self.stats.get("users", {}).keys())
+        ok = 0
+        fail = 0
+        for uid in users:
+            try:
+                self.tg.call(
+                    "sendMessage",
+                    {
+                        "chat_id": int(uid),
+                        "text": f"📢 <b>THÔNG BÁO TỪ ĐỘNG GAME VH</b>\n\n{html.escape(msg_body)}",
+                        "parse_mode": "HTML",
+                        "reply_markup": {
+                            "inline_keyboard": [
+                                [{"text": "🎮 Mở Menu Game", "callback_data": "menu"}]
+                            ]
+                        },
+                    },
+                )
+                ok += 1
+            except Exception:
+                fail += 1
+        self.tg.call(
+            "sendMessage",
+            {"chat_id": admin_chat_id, "text": f"📢 Broadcast xong: thành công {ok}/{len(users)}, lỗi {fail}."},
+        )
 
     def handle_message(self, msg: dict) -> None:
         chat_id = msg["chat"]["id"]
@@ -608,33 +774,30 @@ class DongGameBot:
             self.tg.call("sendMessage", {"chat_id": chat_id, "text": f"chat_id: {chat_id}"})
             return
 
-        if text.startswith("/broadcast ") and self.is_admin(chat_id):
-            msg_body = text.split(None, 1)[1].strip()
-            users = list(self.stats.get("users", {}).keys())
-            ok = 0
-            fail = 0
-            for uid in users:
-                try:
-                    self.tg.call(
-                        "sendMessage",
-                        {
-                            "chat_id": int(uid),
-                            "text": f"📢 <b>THÔNG BÁO TỪ ĐỘNG GAME VH</b>\n\n{html.escape(msg_body)}",
-                            "parse_mode": "HTML",
-                            "reply_markup": {
-                                "inline_keyboard": [
-                                    [{"text": "🎮 Mở Menu Game", "callback_data": "menu"}]
-                                ]
-                            },
-                        },
-                    )
-                    ok += 1
-                except Exception:
-                    fail += 1
-            self.tg.call(
-                "sendMessage",
-                {"chat_id": chat_id, "text": f"📢 Broadcast xong: thành công {ok}/{len(users)}, lỗi {fail}."},
+        if (text == "/broadcast" or text.startswith("/broadcast ")) and self.is_admin(chat_id):
+            msg_body = text[len("/broadcast") :].strip()
+            if not msg_body:
+                self.user_state[chat_id] = {"type": "broadcast"}
+                total_u = len(self.stats.get("users", {}))
+                self.send_or_edit(
+                    chat_id,
+                    f"📢 <b>GỬI THÔNG BÁO TỚI {total_u} NGƯỜI DÙNG</b>\n\n"
+                    "Hãy nhắn nội dung thông báo bạn muốn gửi (hoặc bấm Hủy):",
+                    {"inline_keyboard": [[{"text": "❌ Hủy / Menu chính", "callback_data": "menu"}]]},
+                )
+                return
+            self.run_broadcast(chat_id, msg_body)
+            return
+
+        if text == "/backup" and self.is_admin(chat_id):
+            ok = self.backup.flush_now()
+            total_u = len(self.stats.get("users", {}))
+            msg_txt = (
+                f"✅ Đã sao lưu {total_u} người dùng lên GitHub Gist."
+                if ok
+                else "⚠️ Chưa cấu hình GITHUB_TOKEN / GIST_ID hoặc sao lưu thất bại."
             )
+            self.tg.call("sendMessage", {"chat_id": chat_id, "text": msg_txt})
             return
 
         if text == "/stats" and self.is_admin(chat_id):
@@ -683,6 +846,10 @@ class DongGameBot:
 
         if state:
             kind = state["type"]
+            if kind == "broadcast" and self.is_admin(chat_id):
+                self.user_state.pop(chat_id, None)
+                self.run_broadcast(chat_id, text)
+                return
             now = time.monotonic()
             last = self.last_submit_ts.get(chat_id, 0.0)
             cooldown = 2 if kind == "chat_admin" else 30
@@ -716,7 +883,7 @@ class DongGameBot:
             if kind in ("suggest", "report"):
                 stat_key = "suggests" if kind == "suggest" else "reports"
                 self.stats[stat_key] = self.stats.get(stat_key, 0) + 1
-                save_json(self.stats_path, self.stats)
+                self._persist_stats()
 
             prefix = (
                 "📝 ĐỀ XUẤT GAME MỚI"
@@ -814,6 +981,8 @@ class DongGameBot:
 
         if not chat_id:
             return
+
+        self.record_user(chat_id, first_name, user.get("username") or "")
 
         if data == "menu":
             self.user_state.pop(chat_id, None)
@@ -1055,7 +1224,19 @@ def main() -> None:
 
     tg = TgClient(token)
     catalog = SheetCatalog(sheet_url, ttl_seconds=ttl)
-    bot = DongGameBot(tg, catalog)
+    backup = GistBackup(
+        os.environ.get("GITHUB_TOKEN", ""),
+        os.environ.get("GIST_ID", ""),
+    )
+    bot = DongGameBot(tg, catalog, backup)
+    atexit.register(backup.flush_now)
+
+    def _on_sigterm(_signum: int, _frame: object) -> None:
+        backup.flush_now()
+        raise SystemExit(0)
+
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, _on_sigterm)
 
     me = tg.call("getMe")["result"]
     bot.setup_commands()
